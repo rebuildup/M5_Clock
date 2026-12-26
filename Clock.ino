@@ -104,6 +104,7 @@ const int REPEAT_INTERVAL = 100;
 // ==========================================
 void connectWiFi();
 void maintainWiFi();
+void reportWiFiDiagnostics();
 void handleInput();
 void IRAM_ATTR onTimer(void *arg); // 割り込みハンドラ
 void checkSoundRequests();         // メインループでの音再生
@@ -166,6 +167,7 @@ void IRAM_ATTR onTimer(void *arg)
 // ==========================================
 void setup()
 {
+  Serial.begin(115200);
   auto cfg = M5.config();
   M5.begin(cfg);
   // The UI grid assumes a landscape panel. Absolute rotation values changed
@@ -220,6 +222,32 @@ void connectWiFi()
     retry++;
   }
   wifiRetryAfter = millis() + WIFI_RETRY_INTERVAL_MS;
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    reportWiFiDiagnostics();
+  }
+}
+
+// Prints whether the configured SSID is visible to the radio at all.
+// Distinguishes "AP not found" (band/hidden/wrong SSID) from
+// "AP found but association fails" (password/security).
+void reportWiFiDiagnostics()
+{
+  Serial.printf("[wifi] connect failed, status=%d\n", (int)WiFi.status());
+  int n = WiFi.scanNetworks();
+  bool found = false;
+  int bestRssi = -127;
+  for (int i = 0; i < n; i++)
+  {
+    if (WiFi.SSID(i) == WIFI_SSID)
+    {
+      found = true;
+      bestRssi = WiFi.RSSI(i);
+    }
+  }
+  Serial.printf("[wifi] scan: %d networks, target ssid found=%d rssi=%d\n",
+                n, (int)found, bestRssi);
+  WiFi.scanDelete();
 }
 
 // Keeps Wi-Fi and NTP alive for the whole runtime instead of only at boot.
@@ -230,12 +258,15 @@ void maintainWiFi()
     if (!ntpConfigured)
     {
       ntpConfigured = true;
+      Serial.printf("[wifi] connected, ip=%s rssi=%d\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
       configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
     }
     return;
   }
   if ((long)(millis() - wifiRetryAfter) >= 0)
   {
+    Serial.printf("[wifi] retry, status=%d\n", (int)WiFi.status());
     WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     wifiRetryAfter = millis() + WIFI_RETRY_INTERVAL_MS;
