@@ -103,7 +103,7 @@ const int REPEAT_INTERVAL = 100;
 // 関数プロトタイプ
 // ==========================================
 void connectWiFi();
-void syncTime();
+void maintainWiFi();
 void handleInput();
 void IRAM_ATTR onTimer(void *arg); // 割り込みハンドラ
 void checkSoundRequests();         // メインループでの音再生
@@ -168,7 +168,13 @@ void setup()
 {
   auto cfg = M5.config();
   M5.begin(cfg);
-  M5.Display.setRotation(1);
+  // The UI grid assumes a landscape panel. Absolute rotation values changed
+  // meaning in M5Unified 0.3.0, so derive landscape from the current size
+  // instead of hard-coding a rotation number.
+  if (M5.Display.width() < M5.Display.height())
+  {
+    M5.Display.setRotation(M5.Display.getRotation() ^ 1);
+  }
   M5.Display.setBrightness(128);
 
   // スプライト
@@ -187,7 +193,6 @@ void setup()
   canvas.pushSprite(0, 0);
 
   connectWiFi();
-  syncTime();
 
   // --- タイマー割り込み設定 ---
   const esp_timer_create_args_t timer_args = {
@@ -198,22 +203,42 @@ void setup()
   esp_timer_start_periodic(logic_timer, 10000);
 }
 
+const unsigned long WIFI_RETRY_INTERVAL_MS = 15000;
+unsigned long wifiRetryAfter = 0;
+bool ntpConfigured = false;
+
 void connectWiFi()
 {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   int retry = 0;
-  while (WiFi.status() != WL_CONNECTED && retry < 10)
+  // Up to ~15s: ESP32 scan + WPA handshake can exceed the old 5s budget.
+  while (WiFi.status() != WL_CONNECTED && retry < 30)
   {
     delay(500);
     retry++;
   }
+  wifiRetryAfter = millis() + WIFI_RETRY_INTERVAL_MS;
 }
 
-void syncTime()
+// Keeps Wi-Fi and NTP alive for the whole runtime instead of only at boot.
+void maintainWiFi()
 {
   if (WiFi.status() == WL_CONNECTED)
   {
-    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+    if (!ntpConfigured)
+    {
+      ntpConfigured = true;
+      configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+    }
+    return;
+  }
+  if ((long)(millis() - wifiRetryAfter) >= 0)
+  {
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    wifiRetryAfter = millis() + WIFI_RETRY_INTERVAL_MS;
   }
 }
 
@@ -224,6 +249,7 @@ void loop()
 {
   M5.update();
 
+  maintainWiFi();
   handleInput();
   checkSoundRequests(); // 割り込みからの通知を処理
 
