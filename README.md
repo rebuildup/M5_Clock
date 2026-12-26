@@ -173,6 +173,7 @@ const PomoPhase POMO_CYCLE[] = {
 - Agent / contributor の入口は [`AGENTS.md`](AGENTS.md)。governance は [`constitution/CONSTITUTION.md`](constitution/CONSTITUTION.md) と [`organization/profiles/release-driven-solo.md`](organization/profiles/release-driven-solo.md)。
 - Agent Skill の導入: `mise install` 後に `mise run skills-bootstrap`(`bunx skills install --frozen-lockfile`)。Skill の更新は `mise run skills-update`。
 - canonical validation: Arduino IDE での compile / upload。compile 成功は device 動作の証明ではないため、実機確認は board model・source SHA・観測結果を記録する。
+- 描画ロジックの構造検査: `mise run test`(内部は `bun test`、`render-invariants.test.mjs`)。host 側で実行できる範囲の回帰検査であり、実機描画の証明ではない。
 - CI は未整備。`credentials.h` は commit しない(`credentials.template.h` をコピーして使う)。
 
 ## ライセンス
