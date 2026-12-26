@@ -269,8 +269,9 @@ void reportWiFiDiagnostics()
 }
 
 // Runs once ~8s after link-up. Separates DNS failure from routing/NAT
-// failure: gw ping tests the local path, 8.8.8.8 ping tests forwarding,
-// hostByName tests DNS resolution used by SNTP.
+// failure: hostByName tests DNS, TCP connect to the gateway tests the
+// local path, and TCP connect to a public host tests DNS + forwarding
+// + NAT in one shot. (WiFi.ping is unavailable on this core.)
 void checkConnectivity()
 {
   IPAddress ip;
@@ -280,11 +281,16 @@ void checkConnectivity()
   bool dnsWeb = WiFi.hostByName("www.google.com", ip);
   Serial.printf("[net] dns www.google.com -> %s (%d)\n",
                 ip.toString().c_str(), (int)dnsWeb);
-  bool pingGw = WiFi.ping(WiFi.gatewayIP());
-  Serial.printf("[net] ping gw %s -> %d\n",
-                WiFi.gatewayIP().toString().c_str(), (int)pingGw);
-  bool pingWan = WiFi.ping(IPAddress(8, 8, 8, 8));
-  Serial.printf("[net] ping 8.8.8.8 -> %d\n", (int)pingWan);
+
+  WiFiClient client;
+  bool tcpGw = client.connect(WiFi.gatewayIP(), 80);
+  Serial.printf("[net] tcp gw %s:80 -> %d\n",
+                WiFi.gatewayIP().toString().c_str(), (int)tcpGw);
+  client.stop();
+
+  bool tcpWan = client.connect("www.google.com", 80);
+  Serial.printf("[net] tcp www.google.com:80 -> %d\n", (int)tcpWan);
+  client.stop();
 }
 
 // Keeps Wi-Fi and NTP alive for the whole runtime instead of only at boot.
