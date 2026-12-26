@@ -288,8 +288,14 @@ void checkConnectivity()
                 WiFi.gatewayIP().toString().c_str(), (int)tcpGw);
   client.stop();
 
-  bool tcpWan = client.connect("www.google.com", 80);
-  Serial.printf("[net] tcp www.google.com:80 -> %d\n", (int)tcpWan);
+  // IP literal: bypasses DNS entirely. TCP/53 to Google DNS tests the
+  // WAN path independent of name resolution.
+  bool tcpWan = client.connect(IPAddress(8, 8, 8, 8), 53);
+  Serial.printf("[net] tcp 8.8.8.8:53 -> %d\n", (int)tcpWan);
+  client.stop();
+
+  bool tcpWeb = client.connect("www.google.com", 80);
+  Serial.printf("[net] tcp www.google.com:80 -> %d\n", (int)tcpWeb);
   client.stop();
 }
 
