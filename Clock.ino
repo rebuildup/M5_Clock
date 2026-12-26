@@ -103,7 +103,9 @@ const int REPEAT_INTERVAL = 100;
 // 関数プロトタイプ
 // ==========================================
 void connectWiFi();
-void syncTime();
+void maintainWiFi();
+void reportWiFiDiagnostics();
+void checkConnectivity();
 void handleInput();
 void IRAM_ATTR onTimer(void *arg); // 割り込みハンドラ
 void checkSoundRequests();         // メインループでの音再生
@@ -166,9 +168,16 @@ void IRAM_ATTR onTimer(void *arg)
 // ==========================================
 void setup()
 {
+  Serial.begin(115200);
   auto cfg = M5.config();
   M5.begin(cfg);
-  M5.Display.setRotation(1);
+  // The UI grid assumes a landscape panel. Absolute rotation values changed
+  // meaning in M5Unified 0.3.0, so derive landscape from the current size
+  // instead of hard-coding a rotation number.
+  if (M5.Display.width() < M5.Display.height())
+  {
+    M5.Display.setRotation(M5.Display.getRotation() ^ 1);
+  }
   M5.Display.setBrightness(128);
 
   // スプライト
@@ -187,7 +196,6 @@ void setup()
   canvas.pushSprite(0, 0);
 
   connectWiFi();
-  syncTime();
 
   // --- タイマー割り込み設定 ---
   const esp_timer_create_args_t timer_args = {
@@ -198,22 +206,141 @@ void setup()
   esp_timer_start_periodic(logic_timer, 10000);
 }
 
+const unsigned long WIFI_RETRY_INTERVAL_MS = 30000;
+unsigned long wifiRetryAfter = 0;
+unsigned long wifiConnectedAt = 0;
+bool ntpConfigured = false;
+bool timeSynced = false;
+bool netDiagDone = false;
+
 void connectWiFi()
 {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+#ifdef WIFI_STATIC_IP
+  // Static addressing for networks whose DHCP does not answer this device
+  // (observed on TP-Link_AF0C: associates but never receives an IP).
+  IPAddress ip, gw, sn, dns;
+  ip.fromString(WIFI_STATIC_IP);
+  gw.fromString(WIFI_STATIC_GW);
+  sn.fromString(WIFI_STATIC_SN);
+  dns.fromString(WIFI_STATIC_DNS);
+  WiFi.config(ip, gw, sn, dns);
+  Serial.printf("[wifi] static ip=%s gw=%s\n", WIFI_STATIC_IP, WIFI_STATIC_GW);
+#endif
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   int retry = 0;
-  while (WiFi.status() != WL_CONNECTED && retry < 10)
+  // Up to ~20s: ESP32 scan + WPA handshake + DHCP can exceed the old 5s budget.
+  while (WiFi.status() != WL_CONNECTED && retry < 40)
   {
     delay(500);
     retry++;
   }
+  wifiRetryAfter = millis() + WIFI_RETRY_INTERVAL_MS;
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    reportWiFiDiagnostics();
+  }
 }
 
-void syncTime()
+// Prints whether the configured SSID is visible to the radio at all,
+// and lists every BSS broadcasting it. Multiple BSSIDs under one SSID
+// (mesh/repeater) can leave the STA associated to a node whose DHCP
+// path is broken, which matches the observed "associated but no IP".
+// Distinguishes "AP not found" from "found but association/DHCP fails".
+void reportWiFiDiagnostics()
+{
+  Serial.printf("[wifi] connect failed, status=%d\n", (int)WiFi.status());
+  int n = WiFi.scanNetworks();
+  int matchCount = 0;
+  for (int i = 0; i < n; i++)
+  {
+    if (WiFi.SSID(i) == WIFI_SSID)
+    {
+      matchCount++;
+      Serial.printf("[wifi]   bssid=%s rssi=%d auth=%d\n",
+                    WiFi.BSSIDstr(i).c_str(), WiFi.RSSI(i),
+                    (int)WiFi.encryptionType(i));
+    }
+  }
+  Serial.printf("[wifi] scan: %d networks, target ssid matches=%d\n",
+                n, matchCount);
+  WiFi.scanDelete();
+}
+
+// Runs once ~8s after link-up. Separates DNS failure from routing/NAT
+// failure: hostByName tests DNS, TCP connect to the gateway tests the
+// local path, and TCP connect to a public host tests DNS + forwarding
+// + NAT in one shot. (WiFi.ping is unavailable on this core.)
+void checkConnectivity()
+{
+  IPAddress ip;
+  bool dnsNtp = WiFi.hostByName(NTP_SERVER, ip);
+  Serial.printf("[net] dns %s -> %s (%d)\n", NTP_SERVER,
+                ip.toString().c_str(), (int)dnsNtp);
+  bool dnsWeb = WiFi.hostByName("www.google.com", ip);
+  Serial.printf("[net] dns www.google.com -> %s (%d)\n",
+                ip.toString().c_str(), (int)dnsWeb);
+
+  WiFiClient client;
+  bool tcpGw = client.connect(WiFi.gatewayIP(), 80);
+  Serial.printf("[net] tcp gw %s:80 -> %d\n",
+                WiFi.gatewayIP().toString().c_str(), (int)tcpGw);
+  client.stop();
+
+  // IP literal: bypasses DNS entirely. TCP/53 to Google DNS tests the
+  // WAN path independent of name resolution.
+  bool tcpWan = client.connect(IPAddress(8, 8, 8, 8), 53);
+  Serial.printf("[net] tcp 8.8.8.8:53 -> %d\n", (int)tcpWan);
+  client.stop();
+
+  bool tcpWeb = client.connect("www.google.com", 80);
+  Serial.printf("[net] tcp www.google.com:80 -> %d\n", (int)tcpWeb);
+  client.stop();
+}
+
+// Keeps Wi-Fi and NTP alive for the whole runtime instead of only at boot.
+void maintainWiFi()
 {
   if (WiFi.status() == WL_CONNECTED)
   {
-    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+    if (!ntpConfigured)
+    {
+      ntpConfigured = true;
+      Serial.printf("[wifi] connected, ip=%s rssi=%d\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+    }
+    if (!timeSynced)
+    {
+      struct tm t;
+      if (getLocalTime(&t) && t.tm_year >= 120)
+      {
+        timeSynced = true;
+        Serial.printf("[wifi] time synced: %04d-%02d-%02d %02d:%02d:%02d\n",
+                      t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                      t.tm_hour, t.tm_min, t.tm_sec);
+      }
+    }
+    if (wifiConnectedAt == 0)
+    {
+      wifiConnectedAt = millis();
+    }
+    else if (!netDiagDone && millis() - wifiConnectedAt > 8000)
+    {
+      netDiagDone = true;
+      checkConnectivity();
+    }
+    return;
+  }
+  if ((long)(millis() - wifiRetryAfter) >= 0)
+  {
+    // Do not call WiFi.disconnect() here: the library auto-reconnect is
+    // already running, and an explicit disconnect kills associations that
+    // are still waiting for DHCP (observed as ASSOC_LEAVE mid-handshake).
+    Serial.printf("[wifi] retry, status=%d\n", (int)WiFi.status());
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    wifiRetryAfter = millis() + WIFI_RETRY_INTERVAL_MS;
   }
 }
 
@@ -224,6 +351,7 @@ void loop()
 {
   M5.update();
 
+  maintainWiFi();
   handleInput();
   checkSoundRequests(); // 割り込みからの通知を処理
 
