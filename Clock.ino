@@ -205,7 +205,7 @@ void setup()
   esp_timer_start_periodic(logic_timer, 10000);
 }
 
-const unsigned long WIFI_RETRY_INTERVAL_MS = 15000;
+const unsigned long WIFI_RETRY_INTERVAL_MS = 30000;
 unsigned long wifiRetryAfter = 0;
 bool ntpConfigured = false;
 
@@ -215,8 +215,8 @@ void connectWiFi()
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   int retry = 0;
-  // Up to ~15s: ESP32 scan + WPA handshake can exceed the old 5s budget.
-  while (WiFi.status() != WL_CONNECTED && retry < 30)
+  // Up to ~20s: ESP32 scan + WPA handshake + DHCP can exceed the old 5s budget.
+  while (WiFi.status() != WL_CONNECTED && retry < 40)
   {
     delay(500);
     retry++;
@@ -228,25 +228,28 @@ void connectWiFi()
   }
 }
 
-// Prints whether the configured SSID is visible to the radio at all.
-// Distinguishes "AP not found" (band/hidden/wrong SSID) from
-// "AP found but association fails" (password/security).
+// Prints whether the configured SSID is visible to the radio at all,
+// and lists every BSS broadcasting it. Multiple BSSIDs under one SSID
+// (mesh/repeater) can leave the STA associated to a node whose DHCP
+// path is broken, which matches the observed "associated but no IP".
+// Distinguishes "AP not found" from "found but association/DHCP fails".
 void reportWiFiDiagnostics()
 {
   Serial.printf("[wifi] connect failed, status=%d\n", (int)WiFi.status());
   int n = WiFi.scanNetworks();
-  bool found = false;
-  int bestRssi = -127;
+  int matchCount = 0;
   for (int i = 0; i < n; i++)
   {
     if (WiFi.SSID(i) == WIFI_SSID)
     {
-      found = true;
-      bestRssi = WiFi.RSSI(i);
+      matchCount++;
+      Serial.printf("[wifi]   bssid=%s rssi=%d auth=%d\n",
+                    WiFi.BSSIDstr(i).c_str(), WiFi.RSSI(i),
+                    (int)WiFi.encryptionType(i));
     }
   }
-  Serial.printf("[wifi] scan: %d networks, target ssid found=%d rssi=%d\n",
-                n, (int)found, bestRssi);
+  Serial.printf("[wifi] scan: %d networks, target ssid matches=%d\n",
+                n, matchCount);
   WiFi.scanDelete();
 }
 
@@ -266,8 +269,10 @@ void maintainWiFi()
   }
   if ((long)(millis() - wifiRetryAfter) >= 0)
   {
+    // Do not call WiFi.disconnect() here: the library auto-reconnect is
+    // already running, and an explicit disconnect kills associations that
+    // are still waiting for DHCP (observed as ASSOC_LEAVE mid-handshake).
     Serial.printf("[wifi] retry, status=%d\n", (int)WiFi.status());
-    WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     wifiRetryAfter = millis() + WIFI_RETRY_INTERVAL_MS;
   }
