@@ -115,4 +115,4 @@ M5_Clock is firmware for M5Stack hardware. Source, compiled firmware, selected b
 
 ## Upstream source
 
-Governance baseline: `rebuildup/project-init@release-0-3-0`. Managed Skills track current upstream.
+Governance baseline: `rebuildup/aude-skills`. Managed Skills are pinned by `skills-lock.json` and restored with `bunx skills install --frozen-lockfile`.
