@@ -99,6 +99,12 @@ unsigned long btnBLastRepeat = 0;
 const int REPEAT_DELAY = 400;
 const int REPEAT_INTERVAL = 100;
 
+// Time snapshot shared by input, alarm check and rendering (one read per loop).
+struct tm nowTime;
+int cs10 = 0; // centiseconds: (millis() % 1000) / 10
+unsigned long nowMs = 0;
+bool spriteReady = false;
+
 // ==========================================
 // 関数プロトタイプ
 // ==========================================
@@ -109,18 +115,18 @@ void checkConnectivity();
 void handleInput();
 void IRAM_ATTR onTimer(void *arg); // 割り込みハンドラ
 void checkSoundRequests();         // メインループでの音再生
-void draw();
 void drawGrid();
-void drawCell(int x, int y, int w, int h, String text, const lgfx::IFont *font, uint16_t color, String align = "center", float scale = 1.0);
+void drawCell(int x, int y, int w, int h, const char *text, const lgfx::IFont *font, uint16_t color, const char *align = "center", float scale = 1.0);
 void drawHugeTime(int h_val, int m_val, uint16_t color);
-void drawBtnLabel(int x, String btn, String label);
+void drawBtnLabel(int x, const char *btn, const char *label);
 void drawAlarmIcon(int col, int row, bool active);
 void drawDot(int col, int row, uint16_t color);
 void drawBorderHighlight(uint16_t color);
 
-void drawClockMode();
-void drawPomodoroMode();
-void drawTimerMode();
+// Dirty-rect renderer: only changed screen elements are redrawn and pushed.
+void renderIfNeeded();
+void renderBgRect(int x, int y, int w, int h);
+void renderFull();
 
 // ==========================================
 // 割り込み処理 (IRAM_ATTR: RAM上に配置して高速化)
@@ -188,6 +194,7 @@ void setup()
     return;
   }
   canvas.setTextWrap(false);
+  spriteReady = true;
 
   // 起動画面
   canvas.fillScreen(C_BG);
@@ -351,6 +358,10 @@ void loop()
 {
   M5.update();
 
+  nowMs = millis();
+  cs10 = (int)(nowMs % 1000) / 10;
+  getLocalTime(&nowTime);
+
   maintainWiFi();
   handleInput();
   checkSoundRequests(); // 割り込みからの通知を処理
@@ -358,24 +369,21 @@ void loop()
   // アラーム時刻チェック (メインループで実行)
   if (currentMode == MODE_CLOCK && alarmState.enabled && !alarmState.editing)
   {
-    struct tm t;
-    getLocalTime(&t);
     static int lastSec = -1;
-    if (t.tm_sec != lastSec)
+    if (nowTime.tm_sec != lastSec)
     { // 1秒に1回だけチェック
-      lastSec = t.tm_sec;
-      if (t.tm_hour == alarmState.h && t.tm_min == alarmState.m && t.tm_sec == 0)
+      lastSec = nowTime.tm_sec;
+      if (nowTime.tm_hour == alarmState.h && nowTime.tm_min == alarmState.m && nowTime.tm_sec == 0)
       {
         M5.Speaker.tone(2000, 500);
       }
     }
   }
 
-  draw();
-  canvas.pushSprite(0, 0);
+  // 描画は変化した要素の矩形だけを更新する。無変化時は何もしない。
+  renderIfNeeded();
 
-  // delay(10) を削除し、最速で回す（割り込みがロジックを担保するため）
-  // ただし、CPU負荷を少し下げるために1msだけ待つのが行儀が良い
+  // Keep polling buttons; the 10ms logic timer runs independently.
   delay(1);
 }
 
@@ -568,7 +576,7 @@ void drawGrid()
   }
 }
 
-void drawCell(int x, int y, int w, int h, String text, const lgfx::IFont *font, uint16_t color, String align, float scale)
+void drawCell(int x, int y, int w, int h, const char *text, const lgfx::IFont *font, uint16_t color, const char *align, float scale)
 {
   int px = gx(x);
   int py = gy(y);
@@ -582,7 +590,7 @@ void drawCell(int x, int y, int w, int h, String text, const lgfx::IFont *font, 
   int tx = px;
   int ty = py + ph / 2;
 
-  if (align == "center")
+  if (align[0] == 'c') // "center"
   {
     canvas.setTextDatum(middle_center);
     tx += pw / 2;
@@ -591,7 +599,7 @@ void drawCell(int x, int y, int w, int h, String text, const lgfx::IFont *font, 
     else
       ty -= 2;
   }
-  else if (align == "right")
+  else if (align[0] == 'r') // "right"
   {
     canvas.setTextDatum(middle_right);
     tx += pw - 4;
@@ -600,7 +608,7 @@ void drawCell(int x, int y, int w, int h, String text, const lgfx::IFont *font, 
     else
       ty -= 2;
   }
-  else
+  else // "left"
   {
     canvas.setTextDatum(middle_left);
     tx += 4;
@@ -648,23 +656,28 @@ void drawHugeTime(int h_val, int m_val, uint16_t color)
   canvas.setTextSize(scale);
   canvas.setTextDatum(middle_center);
 
+  char buf[8];
   int y = y_base + 8;
 
-  canvas.drawString(String(h_val / 10), gx(2.5), y);
-  canvas.drawString(String(h_val % 10), gx(5.5), y);
+  sprintf(buf, "%d", h_val / 10);
+  canvas.drawString(buf, gx(2.5), y);
+  sprintf(buf, "%d", h_val % 10);
+  canvas.drawString(buf, gx(5.5), y);
 
   canvas.fillRect(gx(8) - 3, y - 18, 6, 6, C_DIM);
   canvas.fillRect(gx(8) - 3, y + 12, 6, 6, C_DIM);
 
-  canvas.drawString(String(m_val / 10), gx(10.5), y);
-  canvas.drawString(String(m_val % 10), gx(13.5), y);
+  sprintf(buf, "%d", m_val / 10);
+  canvas.drawString(buf, gx(10.5), y);
+  sprintf(buf, "%d", m_val % 10);
+  canvas.drawString(buf, gx(13.5), y);
 
   canvas.setTextSize(1.0);
 }
 
-void drawBtnLabel(int x, String btn, String label)
+void drawBtnLabel(int x, const char *btn, const char *label)
 {
-  if (label == "")
+  if (label[0] == '\0')
     return;
   drawCell(x, 10, 1, 1, btn, &F_LABEL, C_ACCENT, "center");
   drawCell(x + 1, 10, 3, 1, label, &F_LABEL, C_DIM, "center");
@@ -686,76 +699,228 @@ void drawBorderHighlight(uint16_t color)
 }
 
 // ==========================================
-// 描画メイン
+// 描画メイン (dirty-rect レンダリング)
 // ==========================================
-void draw()
+// 画面を6つの要素に分割し、各要素の入力値シグネチャが変わった時だけ
+// 背景を復元して再描画し、その矩形だけをディスプレイへ転送する。
+// canvas は常に正しい合成画像を保持するため、未変化要素の再描画は不要。
+
+struct ScreenElement
 {
-  canvas.fillScreen(C_BG);
-  drawGrid();
+  int16_t x, y, w, h; // pixel rect (w/h == 0 for full-frame element)
+  uint64_t sig;       // last rendered signature
+  void (*draw)(void);
+};
 
-  bool highlight = false;
-  uint16_t hlColor = C_ACCENT;
+// Element draw functions (declared before the table).
+void drawElHeaderLeft();
+void drawElRight();
+void drawElHuge();
+void drawElBottom();
+void drawElCs();
+void drawElFooter();
+void drawElBorder();
+uint64_t sigHeaderLeft();
+uint64_t sigRight();
+uint64_t sigHuge();
+uint64_t sigBottom();
+uint64_t sigCs();
+uint64_t sigFooter();
+uint64_t sigBorder();
 
-  struct tm t;
-  getLocalTime(&t);
+// Indices of elements with cross-element repaint dependencies.
+const int EL_BOTTOM = 3;
+const int EL_CS = 4;
 
+// Pixel rects (320x240 panel, CELL=20 grid).
+ScreenElement els[] = {
+    {20, 20, 180, 20, UINT64_MAX, drawElHeaderLeft},  // MODE label + mode name + status
+    {200, 20, 120, 20, UINT64_MAX, drawElRight},     // alarm info (clock) / h:m:s.cs (others)
+    {30, 48, 270, 112, UINT64_MAX, drawElHuge},      // huge digits
+    {20, 160, 280, 40, UINT64_MAX, drawElBottom},    // date/time line, progress bar, edit hints
+    {260, 160, 40, 40, UINT64_MAX, drawElCs},        // clock centiseconds (hot path)
+    {5, 200, 295, 21, UINT64_MAX, drawElFooter},     // button labels
+    {0, 0, 0, 0, UINT64_MAX, drawElBorder},          // border highlight (full frame)
+};
+const int EL_COUNT = sizeof(els) / sizeof(els[0]);
+
+uint64_t (*sigFns[])(void) = {
+    sigHeaderLeft, sigRight, sigHuge, sigBottom, sigCs, sigFooter, sigBorder,
+};
+
+// Packed row buffer for partial pushes. Largest single element is the
+// huge-digit rect (~30KB); anything bigger falls back to a full pushSprite.
+const int PUSH_BUF_SIZE = 32768;
+uint8_t pushBuf[PUSH_BUF_SIZE];
+
+// Border highlight state shared by sigBorder() and drawElBorder().
+void getHighlight(bool *on, uint16_t *color)
+{
+  *on = false;
+  *color = C_ACCENT;
   if (currentMode == MODE_CLOCK)
   {
-    if (t.tm_min == 0 || t.tm_min == 30)
-      highlight = true;
+    if (nowTime.tm_min == 0 || nowTime.tm_min == 30)
+      *on = true;
   }
   else if (currentMode == MODE_POMODORO)
   {
     if (!POMO_CYCLE[pomo.idx].isWork && pomo.running)
     {
-      highlight = true;
-      hlColor = C_RELAX;
+      *on = true;
+      *color = C_RELAX;
     }
   }
   else if (currentMode == MODE_TIMER)
   {
     if (tmr.finished)
     {
-      highlight = true;
-      hlColor = C_ALERT;
+      *on = true;
+      *color = C_ALERT;
     }
   }
+}
 
-  // Header
-  drawCell(1, 1, 2, 1, "MODE", &F_LABEL, C_ACCENT, "left");
-  String modeLabels[] = {"CLOCK", "POMODORO", "TIMER"};
-  String modeStr = modeLabels[currentMode];
-  if (currentMode == MODE_CLOCK && alarmState.editing)
-    modeStr = "SET ALARM";
-  drawCell(3, 1, 3, 1, modeStr, &F_LABEL, alarmState.editing ? C_EDIT : C_TEXT, "left");
+// --- Signatures: cheap exact encoding of each element's visible inputs ---
 
-  // Status
-  String statusStr = "";
-  uint16_t statusColor = C_DIM;
+uint64_t sigHeaderLeft()
+{
+  int st = 0;
+  if (currentMode == MODE_POMODORO)
+    st = POMO_CYCLE[pomo.idx].isWork ? 1 : 2;
+  else if (currentMode == MODE_TIMER)
+    st = tmr.finished ? 3 : (tmr.running ? 4 : 5);
+  return (uint64_t)currentMode * 16 + (alarmState.editing ? 8 : 0) + st;
+}
+
+uint64_t sigRight()
+{
+  if (currentMode == MODE_CLOCK)
+    return (uint64_t)currentMode * 10000000ull +
+           (alarmState.enabled ? 2000 : 0) + alarmState.h * 60 + alarmState.m;
+  int h = nowTime.tm_hour, m = nowTime.tm_min, s = nowTime.tm_sec;
+  return (uint64_t)currentMode * 10000000ull +
+         ((uint64_t)(h * 60 + m) * 60 + s) * 100 + cs10;
+}
+
+uint64_t sigHuge()
+{
+  int h, m, color;
   if (currentMode == MODE_CLOCK)
   {
-    char buf[16];
-    sprintf(buf, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
-    statusStr = String(buf);
+    h = alarmState.editing ? alarmState.h : nowTime.tm_hour;
+    m = alarmState.editing ? alarmState.m : nowTime.tm_min;
+    color = alarmState.editing ? 2 : 0;
   }
   else if (currentMode == MODE_POMODORO)
   {
-    statusStr = POMO_CYCLE[pomo.idx].isWork ? "WORK" : "BREAK";
-    statusColor = POMO_CYCLE[pomo.idx].isWork ? C_ALERT : C_RELAX;
+    int tl = (int)pomo.timeLeft;
+    h = tl / 60;
+    m = tl % 60;
+    color = 0;
+  }
+  else
+  {
+    int total = tmr.editing ? (tmr.setM * 60 + tmr.setS) : (int)ceil(tmr.timeLeft);
+    h = total / 60;
+    m = total % 60;
+    color = tmr.editing ? 2 : (tmr.finished ? ((nowMs % 500 < 250) ? 3 : 4) : 0);
+  }
+  return (uint64_t)currentMode * 100000 + (uint64_t)color * 10000 + h * 100 + m;
+}
+
+uint64_t sigBottom()
+{
+  if (currentMode == MODE_CLOCK)
+  {
+    if (alarmState.editing)
+      return 0xFFFFFFFFFFFFFFFEull; // distinct from UINT64_MAX init sentinel
+    uint64_t v = (uint64_t)(nowTime.tm_year + 1900);
+    v = v * 100 + (nowTime.tm_mon + 1);
+    v = v * 100 + nowTime.tm_mday;
+    v = v * 8 + nowTime.tm_wday;
+    v = v * 100 + nowTime.tm_sec;
+    return v; // centiseconds live in the EL_CS element
+  }
+  if (currentMode == MODE_POMODORO)
+  {
+    float total = POMO_CYCLE[pomo.idx].durationMin * 60.0f;
+    int w = (int)(gx(14) * (1.0f - pomo.timeLeft / total));
+    return (uint64_t)w * 16 + pomo.idx;
+  }
+  return (uint64_t)tmr.setM * 60 + tmr.setS + (tmr.editing ? 10000 : 0);
+}
+
+// Centisecond digits only exist in clock mode while not editing; any other
+// state renders nothing, so the signature stays constant to avoid repaints.
+uint64_t sigCs()
+{
+  if (currentMode != MODE_CLOCK || alarmState.editing)
+    return 1000;
+  return cs10;
+}
+
+uint64_t sigFooter()
+{
+  return currentMode |
+         (alarmState.editing ? 4 : 0) |
+         (pomo.running ? 8 : 0) |
+         (alarmState.enabled ? 16 : 0) |
+         (tmr.running ? 32 : 0) |
+         (tmr.editing ? 64 : 0) |
+         (tmr.finished ? 128 : 0);
+}
+
+uint64_t sigBorder()
+{
+  bool on;
+  uint16_t c;
+  getHighlight(&on, &c);
+  if (!on)
+    return 0;
+  return 8 + (c == C_RELAX ? 1 : (c == C_ALERT ? 2 : 0));
+}
+
+// --- Element drawing (ported from the former monolithic draw()) ---
+
+void drawElHeaderLeft()
+{
+  drawCell(1, 1, 2, 1, "MODE", &F_LABEL, C_ACCENT, "left");
+  char buf[16];
+  if (currentMode == MODE_CLOCK && alarmState.editing)
+  {
+    strcpy(buf, "SET ALARM");
+  }
+  else
+  {
+    static const char *names[] = {"CLOCK", "POMODORO", "TIMER"};
+    strcpy(buf, names[currentMode]);
+  }
+  drawCell(3, 1, 3, 1, buf, &F_LABEL, alarmState.editing ? C_EDIT : C_TEXT, "left");
+
+  const char *st = "";
+  uint16_t sc = C_DIM;
+  if (currentMode == MODE_POMODORO)
+  {
+    st = POMO_CYCLE[pomo.idx].isWork ? "WORK" : "BREAK";
+    sc = POMO_CYCLE[pomo.idx].isWork ? C_ALERT : C_RELAX;
   }
   else if (currentMode == MODE_TIMER)
   {
     if (tmr.finished)
     {
-      statusStr = "TIME UP";
-      statusColor = C_ALERT;
+      st = "TIME UP";
+      sc = C_ALERT;
     }
     else
-      statusStr = tmr.running ? "RUNNING" : "STOPPED";
+      st = tmr.running ? "RUNNING" : "STOPPED";
   }
-  drawCell(6, 1, 4, 1, statusStr, &F_LABEL, statusColor, "center");
+  if (st[0] != '\0')
+    drawCell(6, 1, 4, 1, st, &F_LABEL, sc, "center");
+}
 
-  // Right Info
+void drawElRight()
+{
   if (currentMode == MODE_CLOCK)
   {
     drawAlarmIcon(10, 1, alarmState.enabled);
@@ -766,30 +931,123 @@ void draw()
   }
   else
   {
-    // 割り込み中はmillis()で描画補完
-    int ms = (millis() % 1000) / 10;
     char buf[16];
-    sprintf(buf, "%02d:%02d:%02d.%02d", t.tm_hour, t.tm_min, t.tm_sec, ms);
+    sprintf(buf, "%02d:%02d:%02d.%02d", nowTime.tm_hour, nowTime.tm_min, nowTime.tm_sec, cs10);
     drawCell(11, 1, 4, 1, buf, &F_LABEL, C_DIM, "right");
   }
+}
 
-  canvas.fillRect(gx(1), gy(2), gx(14), 2, C_GRID);
-  canvas.fillRect(gx(1), gy(10), gx(14), 1, C_GRID);
-
-  switch (currentMode)
+void drawElHuge()
+{
+  if (currentMode == MODE_CLOCK)
   {
-  case MODE_CLOCK:
-    drawClockMode();
-    break;
-  case MODE_POMODORO:
-    drawPomodoroMode();
-    break;
-  case MODE_TIMER:
-    drawTimerMode();
-    break;
+    int h = alarmState.editing ? alarmState.h : nowTime.tm_hour;
+    int m = alarmState.editing ? alarmState.m : nowTime.tm_min;
+    drawHugeTime(h, m, alarmState.editing ? C_EDIT : C_TEXT);
   }
+  else if (currentMode == MODE_POMODORO)
+  {
+    int tl = (int)pomo.timeLeft;
+    drawHugeTime(tl / 60, tl % 60, C_TEXT);
+  }
+  else
+  {
+    int totalSec = tmr.editing ? (tmr.setM * 60 + tmr.setS) : (int)ceil(tmr.timeLeft);
+    uint16_t color = tmr.editing ? C_EDIT
+                                : (tmr.finished ? ((nowMs % 500 < 250) ? C_BG : C_ALERT) : C_TEXT);
+    drawHugeTime(totalSec / 60, totalSec % 60, color);
+  }
+}
 
-  String la = "MODE", lb = "", lc = "";
+void drawElBottom()
+{
+  if (currentMode == MODE_CLOCK)
+  {
+    if (alarmState.editing)
+    {
+      drawCell(1, 8, 14, 2, ":: ALARM EDIT MODE ::", &F_MEDIUM, C_EDIT, "center");
+      return;
+    }
+    int Y = nowTime.tm_year + 1900;
+    int M = nowTime.tm_mon + 1;
+    int D = nowTime.tm_mday;
+    int s = nowTime.tm_sec;
+    static const char *wd[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+
+    char ys[5];
+    sprintf(ys, "%04d", Y);
+    for (int i = 0; i < 4; i++)
+    {
+      char c[2] = {ys[i], '\0'};
+      drawCell(1 + i, 8, 1, 2, c, &F_DIGIT, C_TEXT, "center", 0.6);
+    }
+    drawDot(5, 10, C_DIMMER);
+
+    char mbuf[3];
+    sprintf(mbuf, "%02d", M);
+    char c1[2] = {mbuf[0], '\0'}, c2[2] = {mbuf[1], '\0'};
+    drawCell(5, 8, 1, 2, c1, &F_DIGIT, C_TEXT, "center", 0.6);
+    drawCell(6, 8, 1, 2, c2, &F_DIGIT, C_TEXT, "center", 0.6);
+    drawDot(7, 10, C_DIMMER);
+
+    sprintf(mbuf, "%02d", D);
+    c1[0] = mbuf[0];
+    c2[0] = mbuf[1];
+    drawCell(7, 8, 1, 2, c1, &F_DIGIT, C_TEXT, "center", 0.6);
+    drawCell(8, 8, 1, 2, c2, &F_DIGIT, C_TEXT, "center", 0.6);
+
+    drawCell(9, 8, 2, 2, wd[nowTime.tm_wday], &F_TINY, C_DIM, "center", 2.0);
+
+    sprintf(mbuf, "%02d", s);
+    c1[0] = mbuf[0];
+    c2[0] = mbuf[1];
+    drawCell(11, 8, 1, 2, c1, &F_DIGIT, C_TEXT, "center", 0.6);
+    drawCell(12, 8, 1, 2, c2, &F_DIGIT, C_TEXT, "center", 0.6);
+    // The separator dot and centisecond digits belong to the EL_CS element.
+  }
+  else if (currentMode == MODE_POMODORO)
+  {
+    float total = POMO_CYCLE[pomo.idx].durationMin * 60.0f;
+    float pct = 1.0f - (pomo.timeLeft / total);
+    uint16_t color = POMO_CYCLE[pomo.idx].isWork ? C_ALERT : C_RELAX;
+
+    canvas.fillRect(gx(1), gy(8), gx(14), gy(1), C_GRID);
+    canvas.fillRect(gx(1), gy(8), (int)(gx(14) * pct), gy(1), color);
+
+    char buf[32];
+    sprintf(buf, "CYCLE %d/%d", pomo.idx + 1, (int)(sizeof(POMO_CYCLE) / sizeof(PomoPhase)));
+    drawCell(1, 9, 14, 1, buf, &F_LABEL, C_DIM, "center");
+  }
+  else
+  {
+    char buf[32];
+    if (tmr.editing)
+    {
+      drawCell(1, 8, 14, 2, ":: EDIT MODE ::", &F_MEDIUM, C_DIM, "center");
+    }
+    else
+    {
+      sprintf(buf, "SET: %02d:%02d", tmr.setM, tmr.setS);
+      drawCell(1, 8, 14, 2, buf, &F_MEDIUM, C_DIM, "center");
+    }
+  }
+}
+
+void drawElCs()
+{
+  if (currentMode != MODE_CLOCK || alarmState.editing)
+    return;
+  drawDot(13, 10, C_DIMMER);
+  char mbuf[3];
+  sprintf(mbuf, "%02d", cs10);
+  char c1[2] = {mbuf[0], '\0'}, c2[2] = {mbuf[1], '\0'};
+  drawCell(13, 8, 1, 2, c1, &F_DIGIT, C_DIM, "center", 0.6);
+  drawCell(14, 8, 1, 2, c2, &F_DIGIT, C_DIM, "center", 0.6);
+}
+
+void drawElFooter()
+{
+  const char *la = "MODE", *lb = "", *lc = "";
   if (currentMode == MODE_CLOCK)
   {
     if (alarmState.editing)
@@ -830,96 +1088,184 @@ void draw()
 
   drawCell(5, 10, 1, 1, "/", &F_LABEL, C_DIM, "center");
   drawCell(10, 10, 1, 1, "/", &F_LABEL, C_DIM, "center");
-
-  if (highlight)
-    drawBorderHighlight(hlColor);
 }
 
-void drawClockMode()
+void drawElBorder()
 {
-  struct tm t;
-  getLocalTime(&t);
-  int h = alarmState.editing ? alarmState.h : t.tm_hour;
-  int m = alarmState.editing ? alarmState.m : t.tm_min;
-
-  uint16_t mainColor = alarmState.editing ? C_EDIT : C_TEXT;
-  drawHugeTime(h, m, mainColor);
-
-  if (alarmState.editing)
-  {
-    drawCell(1, 8, 14, 2, ":: ALARM EDIT MODE ::", &F_MEDIUM, C_EDIT, "center");
-  }
-  else
-  {
-    int Y = t.tm_year + 1900;
-    int M = t.tm_mon + 1;
-    int D = t.tm_mday;
-    int s = t.tm_sec;
-    int ms = (millis() % 1000) / 10;
-    const char *wd[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-
-    String ys = String(Y);
-    for (int i = 0; i < 4; i++)
-      drawCell(1 + i, 8, 1, 2, String(ys[i]), &F_DIGIT, C_TEXT, "center", 0.6);
-    drawDot(5, 10, C_DIMMER);
-
-    String ms_str = (M < 10 ? "0" : "") + String(M);
-    drawCell(5, 8, 1, 2, String(ms_str[0]), &F_DIGIT, C_TEXT, "center", 0.6);
-    drawCell(6, 8, 1, 2, String(ms_str[1]), &F_DIGIT, C_TEXT, "center", 0.6);
-    drawDot(7, 10, C_DIMMER);
-
-    String ds = (D < 10 ? "0" : "") + String(D);
-    drawCell(7, 8, 1, 2, String(ds[0]), &F_DIGIT, C_TEXT, "center", 0.6);
-    drawCell(8, 8, 1, 2, String(ds[1]), &F_DIGIT, C_TEXT, "center", 0.6);
-
-    drawCell(9, 8, 2, 2, wd[t.tm_wday], &F_TINY, C_DIM, "center", 2.0);
-
-    String ss = (s < 10 ? "0" : "") + String(s);
-    drawCell(11, 8, 1, 2, String(ss[0]), &F_DIGIT, C_TEXT, "center", 0.6);
-    drawCell(12, 8, 1, 2, String(ss[1]), &F_DIGIT, C_TEXT, "center", 0.6);
-    drawDot(13, 10, C_DIMMER);
-
-    String mss = (ms < 10 ? "0" : "") + String(ms);
-    drawCell(13, 8, 1, 2, String(mss[0]), &F_DIGIT, C_DIM, "center", 0.6);
-    drawCell(14, 8, 1, 2, String(mss[1]), &F_DIGIT, C_DIM, "center", 0.6);
-  }
+  bool on;
+  uint16_t color;
+  getHighlight(&on, &color);
+  if (on)
+    drawBorderHighlight(color);
 }
 
-void drawPomodoroMode()
+// --- Background restore: repaint only the static chrome inside a rect ---
+// Static content is fillScreen(C_BG) + grid lines + two separator bands.
+
+void renderBgRect(int x, int y, int w, int h)
 {
-  int m = (int)pomo.timeLeft / 60;
-  int s = (int)pomo.timeLeft % 60;
-  drawHugeTime(m, s, C_TEXT);
-
-  float total = POMO_CYCLE[pomo.idx].durationMin * 60.0;
-  float pct = 1.0 - (pomo.timeLeft / total);
-  uint16_t color = POMO_CYCLE[pomo.idx].isWork ? C_ALERT : C_RELAX;
-
-  canvas.fillRect(gx(1), gy(8), gx(14), gy(1), C_GRID);
-  canvas.fillRect(gx(1), gy(8), (int)(gx(14) * pct), gy(1), color);
-
-  char buf[32];
-  sprintf(buf, "CYCLE %d/%d", pomo.idx + 1, sizeof(POMO_CYCLE) / sizeof(PomoPhase));
-  drawCell(1, 9, 14, 1, buf, &F_LABEL, C_DIM, "center");
+  canvas.fillRect(x, y, w, h, C_BG);
+  for (int i = 1; i < COLS; i++)
+  {
+    int vx = gx(i);
+    if (vx >= x && vx < x + w)
+      canvas.fillRect(vx, y, 1, h, C_GRID);
+  }
+  for (int j = 1; j < ROWS; j++)
+  {
+    int hy = gy(j);
+    if (hy >= y && hy < y + h)
+      canvas.fillRect(x, hy, w, 1, C_GRID);
+  }
+  // Static separator bands drawn by the old draw(): y=40..42 and y=200..201.
+  int ex = x + w, ey = y + h;
+  int sx = x < 20 ? 20 : x;
+  int sxe = ex < 300 ? ex : 300;
+  int sy = y < 40 ? 40 : y;
+  int se = ey < 42 ? ey : 42;
+  if (sx < sxe && sy < se)
+    canvas.fillRect(sx, sy, sxe - sx, se - sy, C_GRID);
+  sy = y < 200 ? 200 : y;
+  se = ey < 201 ? ey : 201;
+  if (sx < sxe && sy < se)
+    canvas.fillRect(sx, sy, sxe - sx, se - sy, C_GRID);
 }
 
-void drawTimerMode()
+void renderFull()
 {
-  uint16_t color = tmr.editing ? C_EDIT : (tmr.finished ? C_ALERT : C_TEXT);
-  if (tmr.finished && (millis() % 500 < 250))
-    color = C_BG;
+  renderBgRect(0, 0, canvas.width(), canvas.height());
+  for (int i = 0; i < EL_COUNT; i++)
+    els[i].draw();
+  canvas.pushSprite(0, 0);
+  M5.Display.waitDMA();
+}
 
-  int totalSec = tmr.editing ? (tmr.setM * 60 + tmr.setS) : (int)ceil(tmr.timeLeft);
-  drawHugeTime(totalSec / 60, totalSec % 60, color);
+void renderIfNeeded()
+{
+  if (!spriteReady)
+    return;
 
-  if (tmr.editing)
+  int dirtyIdx[EL_COUNT];
+  int dirtyCount = 0;
+  bool needFull = false;
+  bool wasDirty[EL_COUNT] = {};
+  for (int i = 0; i < EL_COUNT; i++)
   {
-    drawCell(1, 8, 14, 2, ":: EDIT MODE ::", &F_MEDIUM, C_DIM, "center");
+    uint64_t s = sigFns[i]();
+    if (s != els[i].sig)
+    {
+      els[i].sig = s;
+      wasDirty[i] = true;
+      if (i == EL_COUNT - 1)
+        needFull = true; // border highlight spans the frame edges
+      else
+        dirtyIdx[dirtyCount++] = i;
+    }
   }
-  else
+
+  // EL_BOTTOM's background restore covers the EL_CS cells (its rect contains
+  // them), so the centiseconds must be repainted whenever the band changes.
+  if (wasDirty[EL_BOTTOM] && !wasDirty[EL_CS] &&
+      currentMode == MODE_CLOCK && !alarmState.editing)
   {
-    char buf[32];
-    sprintf(buf, "SET: %02d:%02d", tmr.setM, tmr.setS);
-    drawCell(1, 8, 14, 2, buf, &F_MEDIUM, C_DIM, "center");
+    els[EL_CS].sig = sigCs();
+    dirtyIdx[dirtyCount++] = EL_CS;
   }
+
+  if (dirtyCount == 0)
+    return;
+  if (needFull || dirtyCount >= 4)
+  {
+    renderFull();
+    return;
+  }
+
+  // Cluster dirty elements whose rects intersect, restore bg per cluster,
+  // then redraw members in element (z) order. Push rects are collected first
+  // so a single DMA wait covers the whole batch.
+  bool merged[EL_COUNT] = {};
+  int rx[EL_COUNT], ry[EL_COUNT], rw[EL_COUNT], rh[EL_COUNT];
+  int nrect = 0;
+  int32_t totalPix = 0;
+  bool overflow = false;
+
+  for (int i = 0; i < dirtyCount && !overflow; i++)
+  {
+    int a = dirtyIdx[i];
+    if (merged[a])
+      continue;
+    int x0 = els[a].x, y0 = els[a].y;
+    int x1 = els[a].x + els[a].w, y1 = els[a].y + els[a].h;
+    bool members[EL_COUNT] = {};
+    members[a] = true;
+    merged[a] = true;
+    bool grew = true;
+    while (grew)
+    {
+      grew = false;
+      for (int j = i + 1; j < dirtyCount; j++)
+      {
+        int b = dirtyIdx[j];
+        if (merged[b])
+          continue;
+        if (els[b].x < x1 && x0 < els[b].x + els[b].w &&
+            els[b].y < y1 && y0 < els[b].y + els[b].h)
+        {
+          merged[b] = true;
+          members[b] = true;
+          grew = true;
+          if (els[b].x < x0) x0 = els[b].x;
+          if (els[b].y < y0) y0 = els[b].y;
+          if (els[b].x + els[b].w > x1) x1 = els[b].x + els[b].w;
+          if (els[b].y + els[b].h > y1) y1 = els[b].y + els[b].h;
+        }
+      }
+    }
+
+    int cw = x1 - x0, ch = y1 - y0;
+    totalPix += (int32_t)cw * ch;
+    if (totalPix > PUSH_BUF_SIZE || nrect >= EL_COUNT)
+    {
+      overflow = true;
+      break;
+    }
+    renderBgRect(x0, y0, cw, ch);
+    for (int k = 0; k < EL_COUNT; k++)
+      if (members[k])
+        els[k].draw();
+    rx[nrect] = x0;
+    ry[nrect] = y0;
+    rw[nrect] = cw;
+    rh[nrect] = ch;
+    nrect++;
+  }
+
+  if (overflow)
+  {
+    // Rare: dirty pixels exceeded the pack buffer. renderFull() repaints the
+    // whole canvas and pushes it, so the display ends up correct regardless
+    // of which clusters were already redrawn.
+    renderFull();
+    return;
+  }
+
+  // Pack all dirty rects into pushBuf, then queue the DMA pushes.
+  const uint8_t *src = (const uint8_t *)canvas.getBuffer();
+  int stride = canvas.width(); // rgb332: 1 byte per pixel
+  uint8_t *d = pushBuf;
+  for (int r = 0; r < nrect; r++)
+  {
+    for (int row = 0; row < rh[r]; row++)
+    {
+      memcpy(d, src + (ry[r] + row) * stride + rx[r], rw[r]);
+      d += rw[r];
+    }
+  }
+  d = pushBuf;
+  for (int r = 0; r < nrect; r++)
+  {
+    M5.Display.pushImageDMA(rx[r], ry[r], rw[r], rh[r], d);
+    d += (size_t)rw[r] * rh[r];
+  }
+  M5.Display.waitDMA();
 }
