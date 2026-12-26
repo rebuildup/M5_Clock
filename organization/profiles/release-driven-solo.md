@@ -8,7 +8,7 @@
 
 M5_Clock の current release-driven development で使用する Operating Model を定義します。
 
-このprofileはproject-initの唯一の正しいorganization topologyではありません。別profileまたはproject-specific modelがConstitutionを満たす場合は置換できます。
+このprofileはaude-skillsの唯一の正しいorganization topologyではありません。別profileまたはproject-specific modelがConstitutionを満たす場合は置換できます。
 
 ## Current topology
 

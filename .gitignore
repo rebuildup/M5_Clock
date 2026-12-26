@@ -1,2 +1,57 @@
-# Wi-Fi認証情報（個人情報保護のため）
+# Wi-Fi認証情報などのローカルsecret実値（templateのみcommit）
 credentials.h
+credentials.*.h
+!credentials.template.h
+
+# env実値（schema/exampleのみcommit可）
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# 一時成果物
+.tmp
+.tmp/
+
+# skills:start
+/.agents/skills/agent-recovery
+/.agents/skills/code-naming
+/.agents/skills/code-review
+/.agents/skills/correctness-assurance
+/.agents/skills/debug-execution
+/.agents/skills/design-refinement
+/.agents/skills/diagnosing-bugs
+/.agents/skills/engineering-decisions
+/.agents/skills/github-delivery
+/.agents/skills/interaction-discipline
+/.agents/skills/natural-japanese
+/.agents/skills/non-interference-execution
+/.agents/skills/onboarding
+/.agents/skills/parallel-orchestration
+/.agents/skills/policy-evaluation
+/.agents/skills/quality-gate
+/.agents/skills/security-maintenance
+/.agents/skills/skill-selection
+/.agents/skills/system-quality
+/.agents/skills/writing-discipline
+/.claude/skills/agent-recovery
+/.claude/skills/code-naming
+/.claude/skills/code-review
+/.claude/skills/correctness-assurance
+/.claude/skills/debug-execution
+/.claude/skills/design-refinement
+/.claude/skills/diagnosing-bugs
+/.claude/skills/engineering-decisions
+/.claude/skills/github-delivery
+/.claude/skills/interaction-discipline
+/.claude/skills/natural-japanese
+/.claude/skills/non-interference-execution
+/.claude/skills/onboarding
+/.claude/skills/parallel-orchestration
+/.claude/skills/policy-evaluation
+/.claude/skills/quality-gate
+/.claude/skills/security-maintenance
+/.claude/skills/skill-selection
+/.claude/skills/system-quality
+/.claude/skills/writing-discipline
+# skills:end
