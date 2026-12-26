@@ -208,11 +208,23 @@ void setup()
 const unsigned long WIFI_RETRY_INTERVAL_MS = 30000;
 unsigned long wifiRetryAfter = 0;
 bool ntpConfigured = false;
+bool timeSynced = false;
 
 void connectWiFi()
 {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+#ifdef WIFI_STATIC_IP
+  // Static addressing for networks whose DHCP does not answer this device
+  // (observed on TP-Link_AF0C: associates but never receives an IP).
+  IPAddress ip, gw, sn, dns;
+  ip.fromString(WIFI_STATIC_IP);
+  gw.fromString(WIFI_STATIC_GW);
+  sn.fromString(WIFI_STATIC_SN);
+  dns.fromString(WIFI_STATIC_DNS);
+  WiFi.config(ip, gw, sn, dns);
+  Serial.printf("[wifi] static ip=%s gw=%s\n", WIFI_STATIC_IP, WIFI_STATIC_GW);
+#endif
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   int retry = 0;
   // Up to ~20s: ESP32 scan + WPA handshake + DHCP can exceed the old 5s budget.
@@ -264,6 +276,17 @@ void maintainWiFi()
       Serial.printf("[wifi] connected, ip=%s rssi=%d\n",
                     WiFi.localIP().toString().c_str(), WiFi.RSSI());
       configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+    }
+    if (!timeSynced)
+    {
+      struct tm t;
+      if (getLocalTime(&t) && t.tm_year >= 120)
+      {
+        timeSynced = true;
+        Serial.printf("[wifi] time synced: %04d-%02d-%02d %02d:%02d:%02d\n",
+                      t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                      t.tm_hour, t.tm_min, t.tm_sec);
+      }
     }
     return;
   }
