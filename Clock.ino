@@ -105,6 +105,7 @@ const int REPEAT_INTERVAL = 100;
 void connectWiFi();
 void maintainWiFi();
 void reportWiFiDiagnostics();
+void checkConnectivity();
 void handleInput();
 void IRAM_ATTR onTimer(void *arg); // 割り込みハンドラ
 void checkSoundRequests();         // メインループでの音再生
@@ -207,8 +208,10 @@ void setup()
 
 const unsigned long WIFI_RETRY_INTERVAL_MS = 30000;
 unsigned long wifiRetryAfter = 0;
+unsigned long wifiConnectedAt = 0;
 bool ntpConfigured = false;
 bool timeSynced = false;
+bool netDiagDone = false;
 
 void connectWiFi()
 {
@@ -265,6 +268,25 @@ void reportWiFiDiagnostics()
   WiFi.scanDelete();
 }
 
+// Runs once ~8s after link-up. Separates DNS failure from routing/NAT
+// failure: gw ping tests the local path, 8.8.8.8 ping tests forwarding,
+// hostByName tests DNS resolution used by SNTP.
+void checkConnectivity()
+{
+  IPAddress ip;
+  bool dnsNtp = WiFi.hostByName(NTP_SERVER, ip);
+  Serial.printf("[net] dns %s -> %s (%d)\n", NTP_SERVER,
+                ip.toString().c_str(), (int)dnsNtp);
+  bool dnsWeb = WiFi.hostByName("www.google.com", ip);
+  Serial.printf("[net] dns www.google.com -> %s (%d)\n",
+                ip.toString().c_str(), (int)dnsWeb);
+  bool pingGw = WiFi.ping(WiFi.gatewayIP());
+  Serial.printf("[net] ping gw %s -> %d\n",
+                WiFi.gatewayIP().toString().c_str(), (int)pingGw);
+  bool pingWan = WiFi.ping(IPAddress(8, 8, 8, 8));
+  Serial.printf("[net] ping 8.8.8.8 -> %d\n", (int)pingWan);
+}
+
 // Keeps Wi-Fi and NTP alive for the whole runtime instead of only at boot.
 void maintainWiFi()
 {
@@ -287,6 +309,15 @@ void maintainWiFi()
                       t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
                       t.tm_hour, t.tm_min, t.tm_sec);
       }
+    }
+    if (wifiConnectedAt == 0)
+    {
+      wifiConnectedAt = millis();
+    }
+    else if (!netDiagDone && millis() - wifiConnectedAt > 8000)
+    {
+      netDiagDone = true;
+      checkConnectivity();
     }
     return;
   }
